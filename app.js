@@ -6,7 +6,7 @@
 (() => {
 'use strict';
 
-const VERSION = '1.0.8';
+const VERSION = '1.0.10';
 const FORMAT = 1;                       // highest data file format this version understands
 const MAIN_WH = { SPW002: 'Main warehouse', SPW003: 'IGMH store' };
 const CANCELLED = new Set(['deleted', 'reversed', 'rejected', 'draft - rejected']);
@@ -712,7 +712,7 @@ function orderResults() {
   } else {
     const t = s.q.trim(), up = t.toUpperCase();
     let byNumber = null;
-    if (up.startsWith('PR') || (up && /^\d+$/.test(up))) { const k = prKey(up); if (k) byNumber = (o) => o.pr === k; }
+    if (up.startsWith('PR') || (up && /^\d+$/.test(up))) { const k = prKey(up); if (k) byNumber = (o) => o.pr === k || o.pr === up; }
     else if (up.startsWith('PO')) { const k = poKey(up); if (k) byNumber = (o) => o.pos.some((p) => p.includes(k)); }
     if (byNumber) list = M.orderList.filter(byNumber);
     else {
@@ -755,7 +755,7 @@ function viewOrder(number) {
     const po = poKey(up);
     const prs = [...(M.prsByPo.get(po) || [])].sort();
     pr = prs[0]; others = prs.slice(1);
-  } else pr = prKey(up);
+  } else pr = M.orders.has(up) ? up : prKey(up);   // the number exactly as the list shows it first, then the usual reading
   const o = pr && M.orders.get(pr);
   if (!o) return topbar(number) + card(null, `<p class="empty">${esc(number)} isn't in the loaded data.</p>`);
   const lines = (M.byPr.get(pr) || []).map((l) => {
