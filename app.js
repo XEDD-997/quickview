@@ -6,7 +6,7 @@
 (() => {
 'use strict';
 
-const VERSION = '1.0.10';
+const VERSION = '1.0.11';
 const FORMAT = 1;                       // highest data file format this version understands
 const MAIN_WH = { SPW002: 'Main warehouse', SPW003: 'IGMH store' };
 const CANCELLED = new Set(['deleted', 'reversed', 'rejected', 'draft - rejected']);
@@ -309,27 +309,35 @@ function buildModel(pack) {
   const unitCounts = new Map();
   for (const o of orderList) unitCounts.set(o.unit, (unitCounts.get(o.unit) || 0) + 1);
 
-  // planning (Master Sheet) and prices
+  // planning (Stock & Reorder in the Planning App; the Master Sheet in older data files) and prices
   const planning = new Map();
   for (const p of planningRows) planning.set(p.code, p);
+  const plan2 = planningRows.some((p) => p.status_tab != null && p.status_tab !== '');   // the new data file
   const prices = new Map();
   for (const p of priceRows) prices.set(p.code, p);
 
   // stock-maintained items, for availability and the Stock tab
   const maintained = [];
   for (const p of planning.values()) {
-    if (String(p.stock_maintained || '').trim().toUpperCase() !== 'YES') continue;
+    const sm = String(p.stock_maintained || '').trim().toUpperCase();
+    if (plan2 ? !['YES', 'TBD', ''].includes(sm) || p.status_tab === 'off' : sm !== 'YES') continue;
     const it = items.get(p.code) || { code: p.code, description: p.code, mainWh: 0, igmh: 0, onOrder: 0, total: 0 };
     const avail = (it.mainWh || 0) + (it.igmh || 0);
     const lower = +p.lower_stock || 0;
-    const out = avail <= 0, below = lower > 0 && avail < lower, onOrder = (it.onOrder || 0) > 0;
-    const needs = (out || below) && !onOrder;
+    const onOrder = (it.onOrder || 0) > 0;
+    let out, below, needs;
+    if (plan2) {                       // Stock & Reorder decides: out of stock, re-order, and what to order now
+      out = p.status_tab === 'out'; below = p.status_tab === 'reorder'; needs = (+p.pr_qty || 0) > 0;
+    } else {
+      out = avail <= 0; below = lower > 0 && avail < lower; needs = (out || below) && !onOrder;
+    }
     const state = needs ? 'needs' : out ? 'out_on_order' : below ? 'below_on_order' : 'ok';
-    maintained.push({ it, p, avail, lower, out, below, onOrder, needs, state, ess: String(p.essentiality || '').trim().toUpperCase(), sheet: p.sheet || '' });
+    maintained.push({ it, p, avail, lower, out, below, onOrder, needs, state, ess: String(p.essentiality || '').trim().toUpperCase(), sheet: p.sheet || '',
+      moh: +p.moh_owed || 0 });
   }
   const sheets = [...new Set(maintained.map((m) => m.sheet).filter(Boolean))];
 
-  return { pack, items, stockBy, recByPo, received, ss, byPr, prsByCode, prsByPo, orders, orderList, unitCounts, planning, prices, maintained, sheets, hasPending: pending.length > 0 };
+  return { pack, items, stockBy, recByPo, received, ss, byPr, prsByCode, prsByPo, orders, orderList, unitCounts, planning, prices, maintained, sheets, plan2, hasPending: pending.length > 0 };
 }
 
 function availability() {
@@ -343,6 +351,7 @@ function availability() {
     if (m.out) { a.outOfStock++; if (m.onOrder) a.outButOnOrder++; }
     if (m.below) a.belowLower++;
     if (m.needs) a.needs++;
+    if (m.moh > 0) a.moh = (a.moh || 0) + 1;
   }
   return a;
 }
@@ -493,7 +502,7 @@ function viewToday() {
 
   const a = availability();
   if (!a) {
-    h += card('Stock availability', `<p class="empty">The Master Sheet isn't in this data file, so availability of stock-maintained items can't be shown.</p>`);
+    h += card('Stock availability', `<p class="empty">The planning list isn't in this data file, so availability of stock items can't be shown.</p>`);
   } else {
     h += card('Stock availability', `
       <div class="tiles">
@@ -503,9 +512,10 @@ function viewToday() {
         <button class="tile t-info" data-go="#/stock?f=noig">${icon('chev', 'go')}<span class="v">${fmtPct(a.igmh, a.items)}</span><span class="l">IGMH store</span><span class="s">in stock at SPW003</span></button>
       </div>
       <div class="pills" style="margin-top:12px">
-        <button class="pill p-${a.needs ? 'bad' : 'good'}" data-go="#/stock?f=needs">${fmtQty(a.needs)} need a PR</button>
-        <button class="pill p-${a.belowLower ? 'warn' : 'good'}" data-go="#/stock?f=below">${fmtQty(a.belowLower)} below lower stock level</button>
-      </div>`, { sub: 'Stock-maintained items, from the Master Sheet · tap to see the items' });
+        <button class="pill p-${a.needs ? 'bad' : 'good'}" data-go="#/stock?f=needs">${fmtQty(a.needs)} ${M.plan2 ? 'to order now' : 'need a PR'}</button>
+        <button class="pill p-${a.belowLower ? 'warn' : 'good'}" data-go="#/stock?f=below">${fmtQty(a.belowLower)} ${M.plan2 ? 're-order' : 'below lower stock level'}</button>
+        ${M.plan2 && a.moh ? `<button class="pill p-warn" data-go="#/stock?f=moh">${fmtQty(a.moh)} still owed to MOH</button>` : ''}
+      </div>`, { sub: M.plan2 ? 'Stock items, from Stock & Reorder · tap to see the items' : 'Stock-maintained items, from the Master Sheet · tap to see the items' });
   }
 
   const followed = followedPrs();
@@ -527,7 +537,7 @@ function viewToday() {
 }
 
 // ------------------------------------------------------------------ Stock (what's required)
-const STOCK_FILTERS = [
+const OLD_FILTERS = [
   { id: 'needs', label: 'Needs a PR', test: (m) => m.needs },
   { id: 'out', label: 'Out of stock', test: (m) => m.out },
   { id: 'outorder', label: 'Out, on order', test: (m) => m.out && m.onOrder },
@@ -536,9 +546,21 @@ const STOCK_FILTERS = [
   { id: 'noig', label: 'Out at IGMH', test: (m) => (m.it.igmh || 0) <= 0 },
   { id: 'all', label: 'All', test: () => true },
 ];
+const PLAN_FILTERS = [                // the data file from Stock & Reorder
+  { id: 'needs', label: 'To order now', test: (m) => m.needs },
+  { id: 'out', label: 'Out of stock', test: (m) => m.out },
+  { id: 'below', label: 'Re-order', test: (m) => m.below },
+  { id: 'ess', label: 'Essential to order', test: (m) => m.needs && m.ess === 'E' },
+  { id: 'moh', label: 'MOH still owed', test: (m) => m.moh > 0 },
+  { id: 'nomw', label: 'Out at main warehouse', test: (m) => (m.it.mainWh || 0) <= 0 },
+  { id: 'noig', label: 'Out at IGMH', test: (m) => (m.it.igmh || 0) <= 0 },
+  { id: 'all', label: 'All', test: () => true },
+];
+const stockFilters = () => (M && M.plan2 ? PLAN_FILTERS : OLD_FILTERS);
 const ESS = { E: 0, V: 1, N: 2 };
 function stockList() {
-  const f = STOCK_FILTERS.find((x) => x.id === ui.stock.f) || STOCK_FILTERS[0];
+  const F = stockFilters();
+  const f = F.find((x) => x.id === ui.stock.f) || F[0];
   const words = ui.stock.q.toLowerCase().split(/\s+/).filter(Boolean);
   const list = M.maintained.filter((m) => (!ui.stock.sheet || m.sheet === ui.stock.sheet) && f.test(m) &&
     (!words.length || words.every((w) => ((m.it.search || m.it.code.toLowerCase()) + ' ' + (m.p.supplier || '') + ' ' + (m.p.brand || '')).toLowerCase().includes(w))));
@@ -551,11 +573,13 @@ function stockRow(m) {
   const it = m.it, p = m.p;
   const dot = m.needs ? 'bad' : m.out ? 'info' : m.below ? 'warn' : 'good';
   const z = (v) => `<b class="${(v || 0) <= 0 ? 'zero' : ''}">${fmtQty(v || 0)}</b>`;
-  const status = m.needs ? pill('Needs a PR', 'bad') : m.out ? pill('Out, on order', 'info') : m.below ? pill('Below level, on order', 'warn') : pill('In stock', 'good');
+  const status = M.plan2 ? pill(p.stock_status || 'In stock', m.out ? 'bad' : m.below ? 'warn' : p.status_tab === 'over' ? 'info' : 'good') + (m.needs ? pill('Order ' + fmtQty(+p.pr_qty), 'bad') : '')
+    : m.needs ? pill('Needs a PR', 'bad') : m.out ? pill('Out, on order', 'info') : m.below ? pill('Below level, on order', 'warn') : pill('In stock', 'good');
   return `<button class="row srow" data-go="#/p/${encodeURIComponent(it.code)}"><span class="dot d-${dot}"></span><div class="main">
     <div class="t">${esc(it.description)}</div>
     <div class="m">${esc([it.code, p.supplier, m.ess ? 'Essentiality ' + m.ess : null].filter(Boolean).join(' · '))}</div>
-    <div class="facts"><span>Main WH ${z(it.mainWh)}</span><span>IGMH ${z(it.igmh)}</span><span>On order <b>${fmtQty(it.onOrder || 0)}</b></span>${m.lower ? `<span>Lower level <b>${fmtQty(m.lower)}</b></span>` : ''}${p.pr_qty ? `<span>PR qty <b>${fmtQty(p.pr_qty)}</b></span>` : ''}</div>
+    <div class="facts"><span>Main WH ${z(it.mainWh)}</span><span>IGMH ${z(it.igmh)}</span><span>On order <b>${fmtQty(it.onOrder || 0)}</b></span>${M.plan2 ? `${p.order_by && m.needs ? `<span>Order by <b>${esc(show(p.order_by))}</b></span>` : ''}${m.moh ? `<span>MOH owed <b>${fmtQty(m.moh)}</b></span>` : ''}`
+      : `${m.lower ? `<span>Lower level <b>${fmtQty(m.lower)}</b></span>` : ''}${p.pr_qty ? `<span>PR qty <b>${fmtQty(p.pr_qty)}</b></span>` : ''}`}</div>
     <div class="pills">${status}</div></div></button>`;
 }
 function stockResults() {
@@ -566,15 +590,15 @@ function stockResults() {
 }
 function viewStock() {
   if (!M) return title('Stock') + noData();
-  if (!M.maintained.length) return title('Stock') + card(null, `<p class="empty">The Master Sheet isn't in this data file, so stock-maintained items can't be listed.</p>`);
+  if (!M.maintained.length) return title('Stock') + card(null, `<p class="empty">The planning list isn't in this data file, so stock items can't be listed.</p>`);
   const counts = {};
-  for (const f of STOCK_FILTERS) counts[f.id] = M.maintained.filter((m) => (!ui.stock.sheet || m.sheet === ui.stock.sheet) && f.test(m)).length;
+  for (const f of stockFilters()) counts[f.id] = M.maintained.filter((m) => (!ui.stock.sheet || m.sheet === ui.stock.sheet) && f.test(m)).length;
   let h = title('Stock', `<button class="icon-btn" data-act="copystock" aria-label="Copy this list">${icon('copy')}</button>`);
-  h += `<p class="sub">Stock-maintained items · what needs ordering first</p>`;
+  h += `<p class="sub">${M.plan2 ? 'Stock items from Stock & Reorder' : 'Stock-maintained items'} · what needs ordering first</p>`;
   if (M.sheets.length > 1) {
     h += `<div class="seg">${['', ...M.sheets].map((s) => `<button type="button" class="${ui.stock.sheet === s ? 'on' : ''}" data-act="sheet" data-v="${esc(s)}">${esc(s ? s.replace('Lab & Consumables', 'Consumables').replace('Machine & Devices', 'Equipment') : 'All')}</button>`).join('')}</div>`;
   }
-  h += `<div class="chips">${STOCK_FILTERS.map((f) => `<button type="button" class="chip ${ui.stock.f === f.id ? 'on' : ''}" data-act="sf" data-v="${f.id}">${esc(f.label)}<span class="c">${fmtQty(counts[f.id])}</span></button>`).join('')}</div>`;
+  h += `<div class="chips">${stockFilters().map((f) => `<button type="button" class="chip ${ui.stock.f === f.id ? 'on' : ''}" data-act="sf" data-v="${f.id}">${esc(f.label)}<span class="c">${fmtQty(counts[f.id])}</span></button>`).join('')}</div>`;
   h += searchBox('stockq', ui.stock.q, 'Search these items, supplier, brand');
   h += `<div id="stockres">${stockResults()}</div>`;
   return h;
@@ -625,7 +649,8 @@ function viewProduct(code) {
   const plan = M.planning.get(code);
   const mm = M.maintained.find((m) => m.it.code === code);
   let h = topbar(code);
-  if (mm && mm.needs) h += `<div class="banner warn">${icon('warn')}<div><b>Needs a PR.</b> ${mm.out ? 'Out of stock' : 'Below the lower stock level'} and nothing is on order.</div></div>`;
+  if (mm && mm.needs && M.plan2) h += `<div class="banner warn">${icon('warn')}<div><b>To order now: ${fmtQty(+plan.pr_qty)}.</b> ${esc(plan.stock_status || '')}${plan.order_by ? ' · order by ' + esc(show(plan.order_by)) : ''}</div></div>`;
+  else if (mm && mm.needs) h += `<div class="banner warn">${icon('warn')}<div><b>Needs a PR.</b> ${mm.out ? 'Out of stock' : 'Below the lower stock level'} and nothing is on order.</div></div>`;
   h += card(null, `<h2 style="margin:0 0 4px;font-size:22px;line-height:1.25">${esc(it.description)}</h2>
     <div class="muted">${esc([it.code, it.sto ? 'STO ' + it.sto : null, it.uom, it.group].filter(Boolean).join(' · '))}</div>
     <div class="pills" style="margin:10px 0 12px">${pill(STOCK[st][0], STOCK[st][1])}</div>
@@ -688,7 +713,16 @@ function viewProduct(code) {
     }
   }
   // planning
-  if (plan) {
+  if (plan && M.plan2) {
+    const ty = { bulk: 'Bulk round', topup: 'Top-up', cycle: 'Own cycle', container: 'Container order' }[plan.order_type] || plan.order_type;
+    const f = [['Stock status', plan.stock_status], ['Reorder qty', +plan.pr_qty ? fmtQty(+plan.pr_qty) : '0'], ['Order type', +plan.pr_qty ? ty : null],
+      ['Order by', +plan.pr_qty && plan.order_by ? show(plan.order_by) : null], ['Order value', +plan.order_value ? fmtMoney(+plan.order_value) : null],
+      ['Next order', plan.next_order ? show(plan.next_order) : null], ['Months of cover', plan.cover != null && plan.cover !== '' ? String(Math.round(plan.cover * 10) / 10) : null],
+      ['MOH still owed', +plan.moh_owed ? fmtQty(+plan.moh_owed) : null],
+      ['Stock maintained', plan.stock_maintained], ['Essentiality', plan.essentiality], ['OTC maintained', plan.otc], ['Supplier', plan.supplier], ['Brand', plan.brand],
+      ['Lead time (months)', plan.lead_time]];
+    h += card('Planning', f.filter((x) => x[1] != null && x[1] !== '').map((x) => kv(x[0], esc(x[1]))).join(''), { sub: 'Stock & Reorder' });
+  } else if (plan) {
     const f = [['Stock maintained', plan.stock_maintained], ['Essentiality', plan.essentiality], ['Supplier', plan.supplier], ['Brand', plan.brand],
       ['Lead time (months)', plan.lead_time], ['Lower stock level', plan.lower_stock != null ? fmtQty(plan.lower_stock) : null],
       ['PR quantity', plan.pr_qty != null ? fmtQty(plan.pr_qty) : null], ['Stock status', plan.stock_status]];
@@ -891,8 +925,11 @@ const ACTIONS = {
   stockmore() { ui.stock.limit += 100; $('#stockres').innerHTML = stockResults(); },
   copystock() {
     const list = stockList();
-    const rows = [['SPA code', 'Description', 'Main WH', 'IGMH', 'On order', 'Lower level', 'PR qty', 'Supplier'].join('\t')]
-      .concat(list.map((m) => [m.it.code, m.it.description, m.it.mainWh || 0, m.it.igmh || 0, m.it.onOrder || 0, m.lower || '', m.p.pr_qty || '', m.p.supplier || ''].join('\t')));
+    const rows = M.plan2
+      ? [['SPA code', 'Description', 'Main WH', 'IGMH', 'On order', 'Status', 'Reorder qty', 'Order by', 'MOH owed', 'Supplier'].join('\t')]
+        .concat(list.map((m) => [m.it.code, m.it.description, m.it.mainWh || 0, m.it.igmh || 0, m.it.onOrder || 0, m.p.stock_status || '', +m.p.pr_qty || '', m.p.order_by || '', m.moh || '', m.p.supplier || ''].join('\t')))
+      : [['SPA code', 'Description', 'Main WH', 'IGMH', 'On order', 'Lower level', 'PR qty', 'Supplier'].join('\t')]
+        .concat(list.map((m) => [m.it.code, m.it.description, m.it.mainWh || 0, m.it.igmh || 0, m.it.onOrder || 0, m.lower || '', m.p.pr_qty || '', m.p.supplier || ''].join('\t')));
     copyText(rows.join('\n')).then(() => toast(`Copied ${list.length} items - paste into Excel or Teams`), () => toast('Couldn\'t copy on this phone'));
   },
   unit(el) { ui.orders.unit = el.dataset.v; store.set('unit', ui.orders.unit); ui.orders.limit = 100; $('#view').innerHTML = viewOrders(); },
